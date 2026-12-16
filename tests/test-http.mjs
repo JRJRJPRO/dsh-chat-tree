@@ -47,7 +47,7 @@ function fakeCtx() {
  * @param headers - 请求头覆盖项（键名小写，Node 就是这么给的）
  * @returns `{status, headers, text, json}`
  */
-async function call(handler, method, url, body, headers) {
+async function call(handler, method, url, body, headers, peer) {
 	const chunks = body === undefined ? [] : [Buffer.from(body)]
 	const req = {
 		method,
@@ -73,7 +73,7 @@ async function call(handler, method, url, body, headers) {
 			out.text = Buffer.isBuffer(payload) ? payload.toString('binary') : String(payload === undefined ? '' : payload)
 		},
 	}
-	await handler(req, res)
+	await handler(req, res, peer)
 	try {
 		out.json = JSON.parse(out.text)
 	} catch {
@@ -202,6 +202,31 @@ console.log('用例 7：拿不到 connection 就一律拒绝，绝不裸奔')
 	//    没有这个服务，上面那条 503 就会变成线上行为：树整个空白，而日志里什么都不会说。
 	check(inject.includes('connection'), 'connection 必须在顶层 inject 里，否则线上拿不到判决，三条路由会全部 503')
 	console.log('  没有 connection / 接口对不上 → 503；正常的照常放行；connection 在顶层 inject 里')
+}
+
+console.log('新版宿主：优先使用路由收到的身份，只有所有者能访问对话树')
+{
+	const owner = { principal: { kind: 'owner' } }
+	const other = { principal: { kind: 'guest' } }
+	const path = '/plugins/dsh-chat-tree/demo'
+	const previous = ctx.connection
+	ctx.connection = { admit: () => ({ rejection: 401 }) }
+	check((await call(demo, 'GET', path, undefined, {}, owner)).status === 200, '已认证的请求不应重复鉴权')
+	check((await call(demo, 'POST', path, '{}', {}, other)).status === 403, '非所有者不能写入')
+	for (const rejection of [401, 403, 503]) {
+		ctx.connection = { admit: () => ({ rejection }) }
+		const reply = await call(demo, 'GET', path)
+		check(reply.status === rejection, `admit 拒绝时应返回 ${rejection}`)
+		if (rejection === 503) check(!reply.json.error.includes('trustedHosts'), '503 不应提示修改信任列表')
+	}
+	const req = {}
+	ctx.connection = { admit: (request) => request === req ? { peer: owner } : { rejection: 403 } }
+	check(rejectionOf(ctx, req) === undefined, '没有路由身份时应把原请求交给 admit')
+	ctx.connection = { admit: () => ({ peer: other }) }
+	check(rejectionOf(ctx, req) === 403, 'admit 返回非所有者时也要拒绝')
+	ctx.connection = { admit: () => ({}) }
+	check(rejectionOf(ctx, req) === 503, '没有明确判决不能放行')
+	ctx.connection = previous
 }
 
 console.log('用例 8：只收 JSON，且 body 有上限')
